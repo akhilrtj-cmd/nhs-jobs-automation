@@ -28,11 +28,17 @@ on:
         description: "Retire/delete closed listings (off = dry run, report only)"
         type: boolean
         default: false
+      force:
+        description: "Apply even if almost no adverts look open (only after checking a dry-run report)"
+        type: boolean
+        default: false
 
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 60 was too short once Bands 4-6 took the list past ~1,200 jobs: runs
+    # were cancelled near the end and a cancelled run changes nothing.
+    timeout-minutes: 180
     steps:
       - name: Decide whether to run, and whether to apply
         id: gate
@@ -43,6 +49,7 @@ jobs:
           if [ "$EVENT" = "workflow_dispatch" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "apply=${{ inputs.apply || 'false' }}" >> "$GITHUB_OUTPUT"
+            echo "force=${{ inputs.force || 'false' }}" >> "$GITHUB_OUTPUT"
           elif [[ "$TODAY" > "2026-10-05" ]] && [ "$((10#$HOUR))" -le 8 ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "apply=true" >> "$GITHUB_OUTPUT"
@@ -77,7 +84,9 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           if [ "${{ steps.gate.outputs.apply }}" = "true" ]; then
-            python check_nhs_closed_jobs.py --apply
+            FORCE=""
+            [ "${{ steps.gate.outputs.force }}" = "true" ] && FORCE="--force"
+            python check_nhs_closed_jobs.py --apply $FORCE
           else
             python check_nhs_closed_jobs.py
           fi

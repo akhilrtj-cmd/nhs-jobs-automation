@@ -26,19 +26,26 @@ itself already gives positive evidence.
 
 Safety rules, mirroring scripts/dead-job-sweep/check_dead_jobs.py:
 
-* A job someone has applied to is retired (isActive = false, closedAt = now),
-  never hard-deleted, because Application.job is onDelete: Cascade and
-  deleting the job would destroy the application record.
+* A job someone has applied to, saved, or that a message points at is
+  retired (isActive = false, closedAt = now), never hard-deleted: deleting it
+  would cascade-delete the application / saved-job record, or blank the
+  message's link to it.
 * Only positive evidence counts as dead: closed wording, or HTTP 404/410.
   Timeouts, blocks and unexpected pages are UNKNOWN and left alone.
 * If the run cannot verify pages in a row, it stops without changing anything.
-* If a large share of checked pages look closed at once, --apply is refused.
-  That pattern is more likely a layout change than a real mass closure.
+* If almost nothing still looks OPEN, --apply is refused: a page-layout change
+  that made open adverts look closed would show up exactly like that.
+  A high share of closures on its own is NOT refused any more. Imports arrive
+  in big batches whose adverts close within days of each other (836 of 1262
+  closed together on 5-6 Dec 2026, all genuinely closed), and a share cap
+  blocked every run from then on, so closed jobs stayed on the site.
 
 Usage:
   python check_nhs_closed_jobs.py              # dry run: writes the report only
   python check_nhs_closed_jobs.py --apply      # retire / delete
   python check_nhs_closed_jobs.py --limit 20   # check the first 20 only
+  python check_nhs_closed_jobs.py --apply --force
+      # skip the "almost nothing looks open" guard, after checking the report
 """
 import csv
 import os
@@ -49,8 +56,10 @@ import psycopg2
 from playwright.sync_api import sync_playwright
 
 REPORT_CSV = "nhs_dead_jobs_report.csv"
-MAX_CLOSED_SHARE = 0.5
-MIN_SAMPLE_FOR_CAP = 20
+# Layout-change guard: with at least this many pages checked, refuse --apply
+# when fewer than MIN_ALIVE_SHARE of them still read as open.
+MIN_SAMPLE_FOR_GUARD = 20
+MIN_ALIVE_SHARE = 0.1
 MAX_CONSECUTIVE_UNKNOWN = 15
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -184,15 +193,21 @@ def apply_changes(db_url, to_retire, to_delete):
 
 def main():
     do_apply = "--apply" in sys.argv
+    force = "--force" in sys.argv
     limit = int(sys.argv[sys.argv.index("--limit") + 1]) if "--limit" in sys.argv else None
 
     db_url = get_database_url()
     conn = psycopg2.connect(db_url)
     cur = conn.cursor()
+    # "applications" counts every record that must survive the job: an
+    # application, a saved job (both cascade-deleted with it) or an inbox
+    # message (whose link to the job would be blanked).
     cur.execute(
         """
         SELECT j.id, j.title, j.company, j."applicationUrl",
                (SELECT COUNT(*) FROM "Application" a WHERE a."jobId" = j.id)
+             + (SELECT COUNT(*) FROM "SavedJob" s WHERE s."jobId" = j.id)
+             + (SELECT COUNT(*) FROM "InboxMessage" m WHERE m."jobId" = j.id)
         FROM "Job" j
         WHERE j."applicationUrl" LIKE %s AND j."isActive" = true
         ORDER BY j.id
@@ -277,8 +292,8 @@ def main():
 
     print()
     print(f"Checked: {len(results)} | alive: {alive} | closed: {len(dead)} | unverified: {unknown}")
-    print(f"Closed with applications (retire): {len(to_retire)}")
-    print(f"Closed with no applications (delete): {len(to_delete)}")
+    print(f"Closed with applications/saves/messages (retire): {len(to_retire)}")
+    print(f"Closed with none of those (delete): {len(to_delete)}")
     print(f"Report written to {REPORT_CSV}")
 
     if not do_apply:
@@ -287,9 +302,11 @@ def main():
     if aborted:
         print("Not applying: the run was aborted.")
         return
-    if len(results) >= MIN_SAMPLE_FOR_CAP and len(dead) / len(results) > MAX_CLOSED_SHARE:
-        print(f"Not applying: {len(dead)} of {len(results)} pages look closed at once. "
-              "That is more likely a layout change than a real mass closure. Check the report.")
+    if (not force and len(results) >= MIN_SAMPLE_FOR_GUARD
+            and alive < MIN_ALIVE_SHARE * len(results)):
+        print(f"Not applying: only {alive} of {len(results)} pages still look open. "
+              "That is more likely an NHS Jobs layout change than real closures. "
+              "Check the report; if the closures are real, rerun with --force.")
         return
     if not dead:
         print("Nothing to change.")
