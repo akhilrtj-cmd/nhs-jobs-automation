@@ -235,8 +235,44 @@ def parse_search_results(page_html):
 
 
 def get_total_result_count(page_html):
-    m = re.search(r'aria-label="(\d+)\s+jobs?\s+found', page_html)
-    return int(m.group(1)) if m else None
+    m = re.search(r'aria-label="([\d,]+)\s+jobs?\s+found', page_html)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+# NHS Jobs sometimes serves GitHub's runners an error / maintenance page with no
+# result count (10 Dec 2026: the run aborted on "None BAND_3 results" while the
+# same search worked minutes later). Reload with growing waits before giving up.
+COUNT_RETRY_WAITS = (30, 60, 120, 240, 480)
+
+
+def page_summary(page_html):
+    """Title + first visible words, so an abort shows what NHS Jobs served."""
+    tree = html.fromstring(page_html or "<html></html>")
+    title = text_or_empty(tree, "//title")
+    body = re.sub(r"\s+", " ", " ".join(tree.xpath("//body//text()")))[:300]
+    return f"title={title!r} text={body.strip()!r}"
+
+
+def load_search_count(page, url, pay_band):
+    """Loads the first search page; returns (html, total_count). Retries the
+    load, with waits, whenever the page carries no readable count."""
+    for attempt, wait in enumerate((0,) + COUNT_RETRY_WAITS):
+        if wait:
+            print(f"    no {pay_band} result count on the page; waiting {wait}s and reloading "
+                  f"(retry {attempt}/{len(COUNT_RETRY_WAITS)})", flush=True)
+            time.sleep(wait)
+        try:
+            goto_with_retry(page, url)
+        except Exception as e:
+            print(f"    could not load {pay_band} search page: {e}", flush=True)
+            continue
+        page.wait_for_timeout(500)
+        search_html = page.content()
+        total = get_total_result_count(search_html)
+        if total is not None:
+            return search_html, total
+        print(f"    page served: {page_summary(search_html)}", flush=True)
+    return None, None
 
 
 def goto_with_retry(page, url, attempts=4, base_delay=3):
@@ -436,15 +472,8 @@ def main():
             total_count = None
             while True:
                 url = search_results_url(page_num, pay_band)
-                try:
-                    goto_with_retry(page, url)
-                except Exception as e:
-                    print(f"ABORT: could not load {pay_band} search page {page_num} after retries: {e}")
-                    sys.exit(1)
-                page.wait_for_timeout(500)
-                search_html = page.content()
                 if total_count is None:
-                    total_count = get_total_result_count(search_html)
+                    search_html, total_count = load_search_count(page, url, pay_band)
                     print(f"NHS Jobs reports {total_count} {pay_band} results.\n")
                     min_expected = MIN_EXPECTED_RESULTS[pay_band]
                     if not total_count or total_count < min_expected:
@@ -452,6 +481,14 @@ def main():
                               "The site layout may have changed or this request may be blocked. "
                               "Not importing anything from a run that can't trust its own result count.")
                         sys.exit(1)
+                else:
+                    try:
+                        goto_with_retry(page, url)
+                    except Exception as e:
+                        print(f"ABORT: could not load {pay_band} search page {page_num} after retries: {e}")
+                        sys.exit(1)
+                    page.wait_for_timeout(500)
+                    search_html = page.content()
 
                 results = parse_search_results(search_html)
                 if not results:

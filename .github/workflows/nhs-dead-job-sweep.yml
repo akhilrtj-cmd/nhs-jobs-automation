@@ -5,12 +5,13 @@ name: NHS dead job sweep
 # so two schedules are registered: 23:05 UTC (00:05 BST) and 00:05 UTC
 # (00:05 GMT).
 #
-# GitHub often starts scheduled runs hours late -- the existing dead-job
-# sweep, scheduled for 03:00 UTC, has been starting around 09:00 UTC. The
-# gate therefore accepts any London hour from 00 to 08 rather than only
-# midnight, so a delayed run still does its job instead of being skipped.
-# The sweep is idempotent (closed listings are retired or removed on the
-# first pass), so an extra run in the window is harmless.
+# GitHub often starts scheduled runs many hours late (10 Dec 2026: 11:12 and
+# 14:18 UK time). There used to be a 00-08 UK-hour window here, and late
+# runs outside it skipped, so whole days went unswept. A scheduled run now
+# always sweeps, whenever GitHub starts it. The sweep is idempotent (closed
+# listings are retired or removed on the first pass), so the second daily
+# schedule is harmless, and the concurrency group below stops two from
+# overlapping.
 #
 # Scheduled runs only apply changes from 6 October 2026 (London) onward.
 # Before then they do nothing, which is how the first live sweep was held
@@ -33,6 +34,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: nhs-dead-job-sweep
+  cancel-in-progress: false
+
 jobs:
   sweep:
     runs-on: ubuntu-latest
@@ -45,16 +50,15 @@ jobs:
         run: |
           EVENT="${{ github.event_name }}"
           TODAY=$(TZ=Europe/London date +%F)
-          HOUR=$(TZ=Europe/London date +%H)
           if [ "$EVENT" = "workflow_dispatch" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "apply=${{ inputs.apply || 'false' }}" >> "$GITHUB_OUTPUT"
             echo "force=${{ inputs.force || 'false' }}" >> "$GITHUB_OUTPUT"
-          elif [[ "$TODAY" > "2026-10-05" ]] && [ "$((10#$HOUR))" -le 8 ]; then
+          elif [[ "$TODAY" > "2026-10-05" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             echo "apply=true" >> "$GITHUB_OUTPUT"
           else
-            echo "London is $TODAY $HOUR:xx -- outside the window (from 2026-10-06, 00-08). Skipping."
+            echo "London is $TODAY -- before the 2026-10-06 start date. Skipping."
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo "apply=false" >> "$GITHUB_OUTPUT"
           fi

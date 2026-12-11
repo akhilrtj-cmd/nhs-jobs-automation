@@ -61,6 +61,8 @@ REPORT_CSV = "nhs_dead_jobs_report.csv"
 MIN_SAMPLE_FOR_GUARD = 20
 MIN_ALIVE_SHARE = 0.1
 MAX_CONSECUTIVE_UNKNOWN = 15
+# Pauses (seconds) taken when MAX_CONSECUTIVE_UNKNOWN is hit, before aborting.
+COOLDOWN_WAITS = (120, 300, 600)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -225,6 +227,7 @@ def main():
     results = []
     aborted = False
     consecutive_unknown = 0
+    cooldowns_used = 0
     consecutive_third_party_failures = 0
     third_party_checks_disabled = False
     with sync_playwright() as p:
@@ -274,6 +277,18 @@ def main():
             })
 
             consecutive_unknown = consecutive_unknown + 1 if verdict == "UNKNOWN" else 0
+            # NHS Jobs sometimes stops answering GitHub's runners for a few
+            # minutes (8 Dec 2026: the first 15 pages all failed and the whole
+            # run gave up). Pause and carry on a few times before aborting;
+            # the unverified pages are simply left for the next run.
+            if consecutive_unknown >= MAX_CONSECUTIVE_UNKNOWN and cooldowns_used < len(COOLDOWN_WAITS):
+                wait = COOLDOWN_WAITS[cooldowns_used]
+                cooldowns_used += 1
+                print(f"    {consecutive_unknown} pages in a row could not be verified; pausing {wait}s "
+                      f"before carrying on (pause {cooldowns_used}/{len(COOLDOWN_WAITS)})", flush=True)
+                time.sleep(wait)
+                consecutive_unknown = 0
+                continue
             if consecutive_unknown >= MAX_CONSECUTIVE_UNKNOWN:
                 print(f"ABORT: {consecutive_unknown} pages in a row could not be verified. "
                       "The site may be blocking or down. Nothing will be changed.", flush=True)
